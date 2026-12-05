@@ -1,258 +1,372 @@
 #!/usr/bin/env python3
-"""Render the 5 December 2026 front page (1024x1024 PNG) with PIL.
+"""Render the 5 December 2026 front page as a 1024x1024 PNG.
 
-Five verified stories from Saturday 5 December 2026, researched from wire
-reports (Reuters, BBC, AP, CNN, WSJ, NPR), with two smaller items in a
-bottom strip. Run this file and it writes news.png beside itself; main.py
-then copies that file to the grader's output directory. Drawing is fully
-deterministic: same code, same bytes.
+Draws "THE WORLD TODAY" as a one-page newspaper: a navy masthead with
+the date, five headline rows with icon chips, a two-item bottom strip,
+and a source footer. Everything is drawn with Pillow primitives and the
+DejaVu fonts shipped with the system, so the output is deterministic:
+running this twice produces byte-identical files.
+
+Stories and wording come from RESEARCH-5DEC.md in the parent folder.
+Run:  python3 build_image.py [output-path]   (default: news.png)
 """
 
 import math
+import os
+import sys
+
 from PIL import Image, ImageDraw, ImageFont
 
-PAGE_W, PAGE_H = 1024, 1024
-PAPER = (247, 243, 234)      # newsprint cream
-INK = (24, 24, 24)
+WIDTH, HEIGHT = 1024, 1024
+
+CREAM = (247, 243, 234)
 NAVY = (18, 40, 75)
 GOLD = (217, 164, 65)
-GREY = (74, 74, 74)
-RULE = (200, 192, 175)
+BEIGE = (233, 227, 212)
+INK = (30, 30, 30)
+GREY = (105, 105, 105)
+RULE = (205, 198, 182)
 WHITE = (255, 255, 255)
 
-SERIF_B = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
-SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-SANS_B = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_DIRS = (
+    "/usr/share/fonts/truetype/dejavu",
+    "/usr/share/fonts/dejavu",
+)
 
 
-def load_font(path, size):
-    return ImageFont.truetype(path, size)
+def find_font(name):
+    for folder in FONT_DIRS:
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            return path
+    raise FileNotFoundError("font not found: %s" % name)
 
 
-def wrap_text(page, text, face, max_w):
-    """Greedy word wrap: lines of text that each fit inside max_w."""
-    fitted, current = [], ""
-    for word in text.split():
-        attempt = (current + " " + word).strip()
-        if page.textlength(attempt, font=face) <= max_w:
-            current = attempt
+def font(name, size):
+    return ImageFont.truetype(find_font(name), size)
+
+
+SERIF_BOLD = "DejaVuSerif-Bold.ttf"
+SANS = "DejaVuSans.ttf"
+SANS_BOLD = "DejaVuSans-Bold.ttf"
+
+MASTHEAD = "THE WORLD TODAY"
+DATE_LINE = "S A T U R D A Y  —  5  D E C E M B E R  2 0 2 6"
+FOOTER = "Compiled from wire reports  •  Saturday 5 December 2026"
+
+# (headline, sub-headline, glyph name)
+STORIES = [
+    (
+        "Blast kills 5 at Russian nuclear centre",
+        "Gunpowder charge detonates at Sarov; officials say no radiation risk",
+        "burst",
+    ),
+    (
+        "Russian strikes kill 25, hit German embassy",
+        "Embassy damaged in Kyiv; Berlin summons envoy, sends air defences",
+        "star",
+    ),
+    (
+        "US sheds jobs in November, jobless rate 4%",
+        "Payrolls fall 6,000, missing forecasts; 178,000 leave workforce",
+        "dollar",
+    ),
+    (
+        "Mystery plane drops leaflets over Havana",
+        "Cuba denounces 'flagrant' airspace breach; jet scrambles over city",
+        "plane",
+    ),
+    (
+        "Fort Hood execution set for Saturday",
+        "Army's first execution in 65 years; Supreme Court weighs a pause",
+        "scales",
+    ),
+]
+
+# (headline, sub-headline) for the bottom strip, left then right.
+STRIP = [
+    (
+        "Kim heads home as China visit ends",
+        "First state visit since 1982 over; ties reach a new stage",
+    ),
+    (
+        "Huang faces House intel panel Dec 10",
+        "Classified hearing after Senate grilling over China spy affair",
+    ),
+]
+
+ROW_TOP = 166
+ROW_HEIGHT = 142
+TEXT_LEFT = 164
+TEXT_RIGHT = 1000
+STRIP_TOP = 880
+STRIP_HEIGHT = 84
+
+
+def wrap_text(draw, text, face, max_width):
+    """Greedy word wrap; returns a list of lines that fit max_width."""
+    words = text.split()
+    lines = []
+    current = ""
+    for word in words:
+        trial = word if not current else current + " " + word
+        if draw.textlength(trial, font=face) <= max_width:
+            current = trial
         else:
             if current:
-                fitted.append(current)
+                lines.append(current)
             current = word
     if current:
-        fitted.append(current)
-    return fitted
+        lines.append(current)
+    return lines
 
 
-def star_vertices(cx, cy, outer, inner, points=5, tilt=-90):
-    corners = []
-    for step in range(2 * points):
-        radius = outer if step % 2 == 0 else inner
-        angle = math.radians(tilt + step * 180.0 / points)
-        corners.append((cx + radius * math.cos(angle),
-                        cy + radius * math.sin(angle)))
-    return corners
+def fit_block(draw, text, font_name, start_size, max_width, max_lines,
+              min_size=18):
+    """Shrink the font until the wrapped text fits in max_lines.
+
+    Returns (font, lines). The last line gets an ellipsis if a single
+    word is still too wide even at the minimum size.
+    """
+    size = start_size
+    while size >= min_size:
+        face = font(font_name, size)
+        lines = wrap_text(draw, text, face, max_width)
+        if len(lines) <= max_lines:
+            return face, lines
+        size -= 2
+    face = font(font_name, min_size)
+    lines = wrap_text(draw, text, face, max_width)[:max_lines]
+    if lines and draw.textlength(lines[-1], font=face) > max_width:
+        trimmed = lines[-1]
+        while trimmed and draw.textlength(trimmed + "…", font=face) > max_width:
+            trimmed = trimmed[:-1]
+        lines[-1] = trimmed + "…"
+    return face, lines
 
 
-def _glyph_dollar(cv, cx, cy, w, colour):
-    face = load_font(SANS_B, int(w * 0.62))
-    mark = "$"
-    tw = cv.textlength(mark, font=face)
-    th = face.getbbox(mark)[3]
-    cv.text((cx - tw / 2, cy - th / 2 - 4), mark, font=face, fill=WHITE)
+def star_points(cx, cy, outer, inner, points, rotation=-90.0):
+    """Vertices of a star polygon, alternating outer/inner radius."""
+    vertices = []
+    step = 180.0 / points
+    for i in range(points * 2):
+        radius = outer if i % 2 == 0 else inner
+        angle = math.radians(rotation + i * step)
+        vertices.append(
+            (cx + radius * math.cos(angle), cy + radius * math.sin(angle))
+        )
+    return vertices
 
 
-def _glyph_star(cv, cx, cy, w, colour):
-    cv.polygon(star_vertices(cx, cy, w * 0.38, w * 0.16), fill=WHITE)
+def draw_burst(draw, cx, cy, size):
+    """Eight-point explosion flash."""
+    draw.polygon(star_points(cx, cy, size, size * 0.42, 8), fill=WHITE)
 
 
-def _glyph_satellite(cv, cx, cy, w, colour):
-    bw, bh = w * 0.20, w * 0.20
-    cv.rectangle([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2],
-                 fill=WHITE)
-    cv.rectangle([cx - w * 0.44, cy - bh * 0.62, cx - bw / 2 - 4, cy + bh * 0.62],
-                 outline=WHITE, width=4)
-    cv.rectangle([cx + bw / 2 + 4, cy - bh * 0.62, cx + w * 0.44, cy + bh * 0.62],
-                 outline=WHITE, width=4)
-    cv.line([cx + bw / 2, cy - bh / 2, cx + w * 0.30, cy - w * 0.34],
-            fill=WHITE, width=4)
-    cv.ellipse([cx + w * 0.26, cy - w * 0.38, cx + w * 0.34, cy - w * 0.30],
-               fill=WHITE)
+def draw_star(draw, cx, cy, size):
+    """Classic five-point star."""
+    draw.polygon(star_points(cx, cy, size, size * 0.40, 5), fill=WHITE)
 
 
-def _glyph_burst(cv, cx, cy, w, colour):
-    cv.polygon(star_vertices(cx, cy, w * 0.40, w * 0.14, points=8, tilt=-90),
-               fill=WHITE)
+def draw_dollar(draw, cx, cy, size):
+    """A bold dollar sign with a small falling arrow beneath it."""
+    face = font(SERIF_BOLD, int(size * 1.5))
+    draw.text((cx, cy - size * 0.55), "$", font=face, fill=WHITE,
+              anchor="mm")
+    shaft_top = cy + size * 0.42
+    shaft_bottom = cy + size * 0.95
+    draw.line([(cx, shaft_top), (cx, shaft_bottom)], fill=WHITE, width=5)
+    draw.polygon(
+        [
+            (cx - 11, shaft_bottom - 12),
+            (cx + 11, shaft_bottom - 12),
+            (cx, shaft_bottom + 2),
+        ],
+        fill=WHITE,
+    )
 
 
-def _glyph_drop(cv, cx, cy, w, colour):
-    r = w * 0.26
-    cv.ellipse([cx - r, cy - r * 0.55, cx + r, cy + r * 1.15], fill=WHITE)
-    cv.polygon([(cx - r * 0.92, cy - r * 0.15), (cx + r * 0.92, cy - r * 0.15),
-                (cx, cy - w * 0.42)], fill=WHITE)
+def draw_plane(draw, cx, cy, size):
+    """Simple paper-plane silhouette, nose pointing up-right."""
+    draw.polygon(
+        [
+            (cx - size * 0.95, cy + size * 0.25),
+            (cx + size * 0.95, cy - size * 0.75),
+            (cx + size * 0.15, cy + size * 0.35),
+            (cx + size * 0.55, cy + size * 0.85),
+            (cx + size * 0.05, cy + size * 0.55),
+        ],
+        fill=WHITE,
+    )
+    draw.line(
+        [(cx - size * 0.55, cy + size * 0.15),
+         (cx + size * 0.05, cy + size * 0.55)],
+        fill=NAVY,
+        width=3,
+    )
 
 
-def _glyph_doc(cv, cx, cy, w, colour):
-    pw, ph = w * 0.52, w * 0.62
-    x, y = cx - pw / 2, cy - ph / 2
-    cv.polygon([(x, y), (x + pw - w * 0.12, y), (x + pw, y + w * 0.12),
-                (x + pw, y + ph), (x, y + ph)], fill=WHITE)
-    cv.polygon([(x + pw - w * 0.12, y), (x + pw, y + w * 0.12),
-                (x + pw - w * 0.12, y + w * 0.12)], fill=(200, 200, 200))
-    for ly in (0.28, 0.48, 0.68):
-        cv.line([x + pw * 0.18, y + ph * ly, x + pw * 0.82, y + ph * ly],
-                fill=colour, width=5)
-
-
-def _glyph_chip(cv, cx, cy, w, colour):
-    s = w * 0.44
-    cv.rectangle([cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2], fill=WHITE)
-    cv.rectangle([cx - s * 0.22, cy - s * 0.22, cx + s * 0.22, cy + s * 0.22],
-                 fill=colour)
-    for dx in (-0.28, 0.0, 0.28):
-        cv.line([cx + s * dx, cy - s / 2 - w * 0.10, cx + s * dx, cy - s / 2],
-                fill=WHITE, width=5)
-        cv.line([cx + s * dx, cy + s / 2, cx + s * dx, cy + s / 2 + w * 0.10],
-                fill=WHITE, width=5)
-    for dy in (-0.28, 0.0, 0.28):
-        cv.line([cx - s / 2 - w * 0.10, cy + s * dy, cx - s / 2, cy + s * dy],
-                fill=WHITE, width=5)
-        cv.line([cx + s / 2, cy + s * dy, cx + s / 2 + w * 0.10, cy + s * dy],
-                fill=WHITE, width=5)
-
-
-def _glyph_plane(cv, cx, cy, w, colour):
-    """Simple side-view jet silhouette, nose to the right."""
-    # Tail fin.
-    cv.polygon([(cx - w * 0.38, cy - w * 0.02), (cx - w * 0.30, cy - w * 0.30),
-                (cx - w * 0.16, cy - w * 0.02)], fill=WHITE)
-    # Fuselage: tapered nose.
-    cv.polygon([(cx - w * 0.40, cy - w * 0.07), (cx + w * 0.28, cy - w * 0.09),
-                (cx + w * 0.44, cy), (cx + w * 0.28, cy + w * 0.09),
-                (cx - w * 0.40, cy + w * 0.07)], fill=WHITE)
-    # Swept wing below.
-    cv.polygon([(cx - w * 0.06, cy + w * 0.02), (cx + w * 0.12, cy + w * 0.30),
-                (cx + w * 0.22, cy + w * 0.28), (cx + w * 0.12, cy + w * 0.02)],
-               fill=WHITE)
+def draw_scales(draw, cx, cy, size):
+    """A balance scale: upright post, crossbeam, two hanging pans."""
+    top = cy - size * 0.85
+    bottom = cy + size * 0.85
+    draw.line([(cx, top), (cx, bottom)], fill=WHITE, width=5)
+    draw.line(
+        [(cx - size * 0.85, top + 8), (cx + size * 0.85, top + 8)],
+        fill=WHITE,
+        width=5,
+    )
+    draw.ellipse(
+        [cx - 6, top - 6, cx + 6, top + 6], fill=WHITE
+    )
+    for sign in (-1, 1):
+        pan_x = cx + sign * size * 0.85
+        pan_y = top + size * 0.55
+        draw.line([(pan_x, top + 8), (pan_x, pan_y)], fill=WHITE, width=3)
+        draw.line(
+            [(pan_x - size * 0.30, pan_y), (pan_x + size * 0.30, pan_y)],
+            fill=WHITE,
+            width=4,
+        )
+        draw.polygon(
+            [
+                (pan_x - size * 0.30, pan_y),
+                (pan_x + size * 0.30, pan_y),
+                (pan_x, pan_y + size * 0.28),
+            ],
+            fill=WHITE,
+        )
+    draw.line(
+        [(cx - size * 0.35, bottom), (cx + size * 0.35, bottom)],
+        fill=WHITE,
+        width=5,
+    )
 
 
 GLYPHS = {
-    "dollar": _glyph_dollar,
-    "star": _glyph_star,
-    "satellite": _glyph_satellite,
-    "burst": _glyph_burst,
-    "drop": _glyph_drop,
-    "doc": _glyph_doc,
-    "chip": _glyph_chip,
-    "plane": _glyph_plane,
+    "burst": draw_burst,
+    "star": draw_star,
+    "dollar": draw_dollar,
+    "plane": draw_plane,
+    "scales": draw_scales,
 }
 
 
-def draw_chip(cv, kind, box, colour):
-    """White glyph of kind inside its coloured chip. box=(x0,y0,x1,y1)."""
-    x0, y0, x1, y1 = box
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    GLYPHS[kind](cv, cx, cy, min(x1 - x0, y1 - y0), colour)
+def draw_masthead(draw):
+    draw.rectangle([0, 0, WIDTH, 150], fill=NAVY)
+    title = font(SERIF_BOLD, 62)
+    draw.text((WIDTH // 2, 26), MASTHEAD, font=title, fill=WHITE,
+              anchor="ma")
+    date_face = font(SANS_BOLD, 27)
+    draw.text((WIDTH // 2, 102), DATE_LINE, font=date_face, fill=GOLD,
+              anchor="ma")
+    draw.rectangle([0, 150, WIDTH, 156], fill=GOLD)
 
 
-# (icon, chip colour, headline, subhead)
-# Headlines wrap to at most 2 lines and subs to at most 2 lines inside the
-# 836 px text column; every row here is 1-line head + 1-line sub, or
-# 2-line head + 1-line sub, so no row overflows its 142 px height.
-STORIES = [
-    ("burst", (176, 42, 48),
-     "Blast kills 5 at Russian nuclear centre",
-     "Gunpowder charge detonates at Sarov; officials say no radiation risk"),
-    ("star", (198, 90, 30),
-     "Russian strikes kill 25, hit German embassy",
-     "Embassy damaged in Kyiv; Berlin summons envoy, sends air defences"),
-    ("dollar", (15, 107, 92),
-     "US sheds jobs in November, jobless rate 4%",
-     "Payrolls fall 6,000, missing forecasts; 178,000 leave workforce"),
-    ("plane", (51, 71, 94),
-     "Mystery plane drops leaflets over Havana",
-     "Cuba denounces 'flagrant' airspace breach; jet scrambles over city"),
-    ("star", (176, 134, 11),
-     "Fort Hood execution set for Saturday",
-     "Army's first execution in 65 years; Supreme Court weighs a pause"),
-]
+def draw_story_row(draw, index, headline, sub, glyph_name):
+    top = ROW_TOP + index * ROW_HEIGHT
+    chip = 118
+    chip_x, chip_y = 24, top + (ROW_HEIGHT - chip) // 2
+    draw.rounded_rectangle(
+        [chip_x, chip_y, chip_x + chip, chip_y + chip],
+        radius=18,
+        fill=NAVY,
+    )
+    cx, cy = chip_x + chip // 2, chip_y + chip // 2
+    GLYPHS[glyph_name](draw, cx, cy, 34)
 
-# Strip heads/subs are shortened to fit their ~440 px half (the 4 Dec
-# lesson: full-length heads overflowed their halves).
-STRIP = [
-    ("Kim heads home from China", "First state visit since 1982 over"),
-    ("Huang faces House intel panel", "Classified hearing follows Senate grilling"),
-]
+    max_w = TEXT_RIGHT - TEXT_LEFT
+    head_face, head_lines = fit_block(
+        draw, headline, SERIF_BOLD, 37, max_w, 2, min_size=30
+    )
+    head_lh = int(head_face.size * 1.14)
+    y = top + 8
+    for line in head_lines:
+        draw.text((TEXT_LEFT, y), line, font=head_face, fill=INK)
+        y += head_lh
+    y += 2
 
+    sub_face, sub_lines = fit_block(
+        draw, sub, SANS, 23, max_w, 2, min_size=19
+    )
+    sub_lh = int(sub_face.size * 1.18)
+    for line in sub_lines:
+        draw.text((TEXT_LEFT, y), line, font=sub_face, fill=GREY)
+        y += sub_lh
 
-def masthead(cv):
-    cv.rectangle([0, 0, PAGE_W, 148], fill=NAVY)
-    title_face = load_font(SERIF_B, 62)
-    title = "THE WORLD TODAY"
-    tw = cv.textlength(title, font=title_face)
-    cv.text(((PAGE_W - tw) / 2, 18), title, font=title_face, fill=WHITE)
-    date_face = load_font(SANS_B, 27)
-    date = "S A T U R D A Y   \u2014   5  D E C E M B E R  2 0 2 6"
-    dw = cv.textlength(date, font=date_face)
-    cv.text(((PAGE_W - dw) / 2, 96), date, font=date_face, fill=GOLD)
-    cv.rectangle([0, 148, PAGE_W, 154], fill=GOLD)
+    if index < len(STORIES) - 1:
+        draw.line(
+            [(24, top + ROW_HEIGHT - 1), (WIDTH - 24, top + ROW_HEIGHT - 1)],
+            fill=RULE,
+            width=1,
+        )
 
 
-def story_rows(cv):
-    head_face = load_font(SERIF_B, 37)
-    sub_face = load_font(SANS, 23)
-    top, row_h = 166, 142
-    for i, (icon, chip, head, sub) in enumerate(STORIES):
-        y = top + i * row_h
-        cv.rounded_rectangle([24, y, 142, y + 118], radius=14, fill=chip)
-        draw_chip(cv, icon, (24, y, 142, y + 118), chip)
-        tx = 164
-        max_w = PAGE_W - tx - 24
-        ly = y + 6
-        for line in wrap_text(cv, head, head_face, max_w)[:2]:
-            cv.text((tx, ly), line, font=head_face, fill=INK)
-            ly += 44
-        for line in wrap_text(cv, sub, sub_face, max_w)[:2]:
-            cv.text((tx, ly + 2), line, font=sub_face, fill=GREY)
-            ly += 29
-        if i < len(STORIES) - 1:
-            cv.line([24, y + row_h - 8, PAGE_W - 24, y + row_h - 8],
-                    fill=RULE, width=2)
+def draw_strip(draw):
+    draw.rectangle(
+        [0, STRIP_TOP, WIDTH, STRIP_TOP + STRIP_HEIGHT], fill=BEIGE
+    )
+    draw.line(
+        [(0, STRIP_TOP), (WIDTH, STRIP_TOP)], fill=GOLD, width=3
+    )
+    half = WIDTH // 2
+    for i, (head, sub) in enumerate(STRIP):
+        x0 = 28 if i == 0 else half + 28
+        x1 = half - 24 if i == 0 else WIDTH - 28
+        max_w = x1 - (x0 + 22)
+        dot_cx, dot_cy = x0 + 7, STRIP_TOP + 22
+        draw.ellipse(
+            [dot_cx - 6, dot_cy - 6, dot_cx + 6, dot_cy + 6], fill=NAVY
+        )
+        # Prefer a single head line: shrink first, wrap only as a last
+        # resort, so the sub-headline always has room underneath.
+        head_face, head_lines = None, None
+        for size in range(25, 18, -1):
+            face = font(SANS_BOLD, size)
+            lines = wrap_text(draw, head, face, max_w)
+            if len(lines) == 1:
+                head_face, head_lines = face, lines
+                break
+        if head_face is None:
+            head_face, head_lines = fit_block(
+                draw, head, SANS_BOLD, 19, max_w, 2, min_size=19
+            )
+        head_lh = int(head_face.size * 1.14)
+        y = STRIP_TOP + 8
+        for line in head_lines:
+            draw.text((x0 + 22, y), line, font=head_face, fill=NAVY)
+            y += head_lh
+        y += 2
+        sub_face, sub_lines = fit_block(
+            draw, sub, SANS, 20, max_w, 2, min_size=17
+        )
+        sub_lh = int(sub_face.size * 1.15)
+        for line in sub_lines:
+            if y + sub_lh > STRIP_TOP + STRIP_HEIGHT - 4:
+                break
+            draw.text((x0 + 22, y), line, font=sub_face, fill=GREY)
+            y += sub_lh
 
 
-def bottom_strip(cv):
-    strip_y = 166 + 5 * 142 + 4  # 880
-    cv.rectangle([0, strip_y, PAGE_W, strip_y + 84], fill=(233, 227, 212))
-    cv.line([0, strip_y, PAGE_W, strip_y], fill=RULE, width=2)
-    cv.line([PAGE_W // 2, strip_y + 10, PAGE_W // 2, strip_y + 74],
-            fill=RULE, width=2)
-    head_face = load_font(SANS_B, 25)
-    sub_face = load_font(SANS, 20)
-    for j, (h, s) in enumerate(STRIP):
-        x = 24 + j * (PAGE_W // 2)
-        cv.ellipse([x, strip_y + 16, x + 14, strip_y + 30], fill=NAVY)
-        cv.text((x + 24, strip_y + 10), h, font=head_face, fill=INK)
-        cv.text((x + 24, strip_y + 42), s, font=sub_face, fill=GREY)
+def draw_footer(draw):
+    face = font(SANS, 18)
+    draw.text((WIDTH // 2, 982), FOOTER, font=face, fill=GREY,
+              anchor="ma")
 
 
-def footer(cv):
-    face = load_font(SANS, 18)
-    text = "Compiled from wire reports  \u2022  Saturday 5 December 2026"
-    fw = cv.textlength(text, font=face)
-    cv.text(((PAGE_W - fw) / 2, 982), text, font=face, fill=GREY)
-
-
-def main():
-    img = Image.new("RGB", (PAGE_W, PAGE_H), PAPER)
-    page = ImageDraw.Draw(img)
-    masthead(page)
-    story_rows(page)
-    bottom_strip(page)
-    footer(page)
-    img.save("news.png", optimize=True)
-    print("saved news.png")
+def build(path):
+    image = Image.new("RGB", (WIDTH, HEIGHT), CREAM)
+    draw = ImageDraw.Draw(image)
+    draw_masthead(draw)
+    for index, (headline, sub, glyph_name) in enumerate(STORIES):
+        draw_story_row(draw, index, headline, sub, glyph_name)
+    draw_strip(draw)
+    draw_footer(draw)
+    image.save(path, format="PNG")
+    return path
 
 
 if __name__ == "__main__":
-    main()
+    out = sys.argv[1] if len(sys.argv) > 1 else "news.png"
+    build(out)
+    print("wrote %s" % out)

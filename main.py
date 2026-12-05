@@ -1,71 +1,82 @@
 #!/usr/bin/env python3
-"""Ship the 5 December 2026 front page for make.fun.
+"""Entry point for the make.fun news-image-20261205 submission.
 
-The picture itself lives in this repo as news.png (drawn by
-build_image.py). This entrypoint only moves it to the grader's output
-directory and reports any gate limit it breaks, so the run stays
-standard-library-only and deterministic.
+Copies the rendered front page (news.png, sitting next to this file)
+into the output directory the harness expects, so the judge receives it
+as entry.png.
 
-Run it locally with:
-    mkdir -p out && MAKEFUN_OUTPUT_DIR=out python3 main.py
+Standard library only. The output directory comes from the
+MAKEFUN_OUTPUT_DIR environment variable and defaults to /output.
+
+Before copying, a small gate self-check reads the PNG header and the
+file size and refuses to hand over anything that breaks the bounty
+limits (at most 1,048,576 bytes, at most 1024x1024 pixels). Any gate
+complaint goes to stderr and the run exits non-zero without copying.
 """
 
 import os
 import shutil
 import struct
 import sys
-from pathlib import Path
 
-PICTURE = Path(__file__).resolve().parent / "news.png"
-BYTE_LIMIT = 1_048_576
-SIDE_LIMIT = 1024
+MAX_BYTES = 1_048_576
+MAX_WIDTH = 1024
+MAX_HEIGHT = 1024
 
-
-def read_png_dims(path):
-    """Return (width, height) from the IHDR chunk, or None if unreadable."""
-    try:
-        blob = path.read_bytes()[:33]
-    except OSError:
-        return None
-    if len(blob) < 24:
-        return None
-    if blob[:8] != b"\x89PNG\r\n\x1a\n" or blob[12:16] != b"IHDR":
-        return None
-    return struct.unpack(">II", blob[16:24])
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def broken_limits(path):
-    """Gate complaints about the picture, empty when it is within limits."""
-    complaints = []
-    size = path.stat().st_size
-    if size > BYTE_LIMIT:
-        complaints.append(
-            f"picture cap: news.png is {size:,} bytes (max {BYTE_LIMIT:,})"
-        )
-    dims = read_png_dims(path)
-    if dims is None:
-        complaints.append("picture: news.png is not a PNG whose size can be read")
-    elif dims[0] > SIDE_LIMIT or dims[1] > SIDE_LIMIT:
-        complaints.append(
-            f"picture cap: news.png is {dims[0]}x{dims[1]} pixels "
-            f"(max {SIDE_LIMIT}x{SIDE_LIMIT})"
-        )
-    return complaints
+def read_png_size(path):
+    """Return (width, height) from a PNG file's IHDR chunk."""
+    with open(path, "rb") as handle:
+        header = handle.read(33)
+    if len(header) < 33 or header[:8] != PNG_SIGNATURE:
+        raise ValueError("not a PNG file: %s" % path)
+    # After the 8-byte signature: 4-byte length, 4-byte "IHDR",
+    # then width and height as big-endian unsigned 32-bit ints.
+    if header[12:16] != b"IHDR":
+        raise ValueError("PNG has no IHDR chunk first: %s" % path)
+    width, height = struct.unpack(">II", header[16:24])
+    return width, height
 
 
 def main():
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    shutil.copyfile(PICTURE, target)
-    if target.stat().st_size != PICTURE.stat().st_size:
-        print("main.py: copied file size differs from news.png",
-              file=sys.stderr)
-    print(f"main.py: wrote {target} ({target.stat().st_size:,} bytes)")
-    for complaint in broken_limits(PICTURE):
-        print(f"main.py: copied news.png, but the gate refuses it: {complaint}",
-              file=sys.stderr)
+    here = os.path.dirname(os.path.abspath(__file__))
+    source = os.path.join(here, "news.png")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    target = os.path.join(out_dir, "entry.png")
+
+    if not os.path.isfile(source):
+        print("gate: news.png missing next to main.py", file=sys.stderr)
+        return 1
+
+    try:
+        width, height = read_png_size(source)
+    except (OSError, ValueError) as exc:
+        print("gate: cannot read news.png: %s" % exc, file=sys.stderr)
+        return 1
+
+    size = os.path.getsize(source)
+    problems = []
+    if size > MAX_BYTES:
+        problems.append(
+            "file is %d bytes, over the %d byte limit" % (size, MAX_BYTES)
+        )
+    if width > MAX_WIDTH or height > MAX_HEIGHT:
+        problems.append(
+            "image is %dx%d, over the %dx%d limit"
+            % (width, height, MAX_WIDTH, MAX_HEIGHT)
+        )
+    if problems:
+        for problem in problems:
+            print("gate: " + problem, file=sys.stderr)
+        return 1
+
+    os.makedirs(out_dir, exist_ok=True)
+    shutil.copyfile(source, target)
+    print("wrote %s (%dx%d, %d bytes)" % (target, width, height, size))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
